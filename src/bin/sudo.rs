@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::env;
-use std::io::{self, Write};
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, exit};
@@ -17,6 +17,7 @@ use syscall::error::*;
 use syscall::flag::*;
 use syscall::schemev2::NewFdFlags;
 use termion::input::TermRead;
+use termion::raw::IntoRawMode;
 
 const MAX_ATTEMPTS: u16 = 3;
 const _MAN_PAGE: &'static str = /* @MANSTART{sudo} */
@@ -61,35 +62,44 @@ fn main() {
         run_command_as_root(&cmd, &args.collect());
     }
 
+    let Ok(mut tty) = termion::get_tty() else {
+        eprintln!("sudo: a terminal is required to authenticate");
+        exit(1);
+    };
+
     let file = libredox::Fd::open("/scheme/sudo", libredox::flag::O_CLOEXEC, 0).unwrap();
 
     let mut attempts = 0;
 
     loop {
-        print!("[sudo] password for {}: ", user.user);
-        let _ = io::stdout().flush();
+        let password = {
+            // echo should be off before the prompt is displayed
+            let mut raw_tty = (&mut tty).into_raw_mode().unwrap();
+            write!(raw_tty, "[sudo] password for {}: ", user.user).unwrap();
+            raw_tty.flush().unwrap();
+            raw_tty.read_line().unwrap()
+        };
 
-        match io::stdin().read_passwd(&mut io::stdout()).unwrap() {
-            Some(password) => {
-                println!();
+        writeln!(tty).unwrap();
 
-                match file.write(password.as_bytes()) {
-                    Ok(_) => break,
-                    Err(err) if err.errno() == EPERM => {
-                        attempts += 1;
-                        eprintln!(
-                            "sudo: incorrect password or not in sudo group ({}/{})",
-                            attempts, MAX_ATTEMPTS,
-                        );
-                        if attempts >= MAX_ATTEMPTS {
-                            exit(1);
-                        }
+        match password {
+            Some(password) => match file.write(password.as_bytes()) {
+                Ok(_) => break,
+                Err(err) if err.errno() == EPERM => {
+                    attempts += 1;
+                    writeln!(
+                        tty,
+                        "sudo: incorrect password or not in sudo group ({}/{})",
+                        attempts, MAX_ATTEMPTS,
+                    )
+                    .unwrap();
+                    if attempts >= MAX_ATTEMPTS {
+                        exit(1);
                     }
-                    Err(err) => panic!("{err}"),
                 }
-            }
+                Err(err) => panic!("{err}"),
+            },
             None => {
-                println!();
                 exit(1);
             }
         }
